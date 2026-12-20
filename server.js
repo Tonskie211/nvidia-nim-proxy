@@ -1,134 +1,143 @@
-// server.js - OpenAI to NVIDIA NIM API Proxy (Optimized for Janitor AI)
-// Updated: October 16, 2026 — model IDs verified against build.nvidia.com / integrate.api.nvidia.com/v1/models
+// server.js - OpenAI → NVIDIA NIM proxy, tuned for Janitor AI (v3.1, December 2026)
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
+const http = require('http');
+const https = require('https');
+const { StringDecoder } = require('string_decoder');
 
 const app = express();
+app.disable('x-powered-by');
 const PORT = process.env.PORT || 3000;
 
-// Middleware
 app.use(cors());
-app.use(express.json({ limit: '100mb' }));
-app.use(express.urlencoded({ limit: '100mb', extended: true }));
+app.use(express.json({ limit: '20mb' }));
 
-// NVIDIA NIM API configuration
-const NIM_API_BASE = process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1';
+// ───────────────────────── Configuration ─────────────────────────
+const NIM_API_BASE = (process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, '');
 const NIM_API_KEY = process.env.NIM_API_KEY;
 
-// 🔥 REASONING DISPLAY TOGGLE - Shows/hides reasoning in output
-const SHOW_REASONING = process.env.SHOW_REASONING === 'true' || false;
+const envBool = (name, def = false) => {
+  const v = process.env[name];
+  return v === undefined ? def : String(v).toLowerCase() === 'true';
+};
+const SHOW_REASONING = envBool('SHOW_REASONING');                  // show <think>…</think> in replies
+const ENABLE_THINKING_MODE = envBool('ENABLE_THINKING_MODE');      // ask supported models to think
+const RP_GUARD = envBool('RP_GUARD', true);                        // stop the model writing the user's turn
+const FORWARD_SAMPLING = envBool('FORWARD_SAMPLING_PARAMS', true); // pass top_p / penalties / stop through
+const KEEP_ALIVE = envBool('KEEP_ALIVE');                          // self-ping so Render's free tier doesn't sleep
+const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || '120000', 10);
 
-// 🔥 THINKING MODE TOGGLE - Enables thinking for specific models that support it
-const ENABLE_THINKING_MODE = process.env.ENABLE_THINKING_MODE === 'true' || false;
+// One keep-alive HTTP client = no new TLS handshake per request
+const nim = axios.create({
+  baseURL: NIM_API_BASE,
+  timeout: REQUEST_TIMEOUT_MS,
+  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 50 }),
+  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 50 }),
+  headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${NIM_API_KEY}` }
+});
 
-// How many models (primary + fallbacks) to try per request. NVIDIA's free tier is ~40 RPM,
-// so don't hammer it with a long chain on every 429.
-const MAX_FALLBACK_ATTEMPTS = parseInt(process.env.MAX_FALLBACK_ATTEMPTS, 10) || 4;
-
-// Upstream request timeout (ms). A hung model falls through to the next one.
-const UPSTREAM_TIMEOUT_MS = parseInt(process.env.UPSTREAM_TIMEOUT_MS, 10) || 60000;
-
-// If true, still try mapped models that are missing from NVIDIA's public model list (e.g. gated ones like Kimi K3)
-const ALLOW_UNLISTED_MODELS = process.env.ALLOW_UNLISTED_MODELS === 'true';
-
-// 🎯 MODEL MAPPING — updated October 2026
+// ───────────────────────── Models ─────────────────────────
+// Aliases you type into Janitor AI → real NIM model IDs.
+// Verified against public trackers read Dec 16, 2026. NVIDIA retires models every few weeks,
+// so every target is also checked against NIM's LIVE model list (see refreshLiveModels):
+// retired models are hidden and requests quietly fall through to the fallback chain.
 //
-// REMOVED from NIM since the last version of this file:
-//   • minimaxai/minimax-m3           — gone from the catalog
-//   • openai/gpt-oss-120b            — gone (only gpt-oss-20b remains)
-//   • deepseek-ai/deepseek-v4-pro    — deprecated Aug 7 2026, replaced by deepseek-v4-pro-0813
-//   • z-ai/glm-5.2, stepfun step-3.7-flash, mistral-medium-3.5 / small-4, inkling — no longer in the
-//     current model list; superseded by GLM-5.3, Step-5 preview, etc.
-// The old Janitor alias names (minimax, glm-pro, step-flash, ...) are kept and redirected to the
-// closest live replacement so existing Janitor AI configs don't break.
+// RETIRED, do not use: deepseek-v4-pro / v4-flash / v4.1-flash, glm-5.2, glm-5.3 (non-flash),
+// minimax-m3, kimi-k3, step-3.7-flash, gpt-oss-20b/120b, gemma-4-31b-it, diffusiongemma.
 const MODEL_MAPPING = {
-  // --- DeepSeek ---
-  // NOTE: deepseek-v4-pro-0813 returned 410 (Gone) on the API and is not in the public list, so Pro aliases use V4.1 Flash
-  'deepseek-v4-pro':    'deepseek-ai/deepseek-v4.1-flash',
-  'deepseek-v4-pro-0813': 'deepseek-ai/deepseek-v4.1-flash',
-  'deepseek-flash':     'deepseek-ai/deepseek-v4.1-flash',    // 552B MoE / 8B active, 1M ctx, multimodal
-  'gpt-4':              'z-ai/glm-5.3',
-
+  // --- GLM ---
+  'glm-flash':          'z-ai/glm-5.3-flash',
+  'glm-pro':            'z-ai/glm-5.3-flash',
+  // --- MiniMax ---
+  'minimax':            'minimaxai/minimax-m3.1-flash',
+  'gpt-4o':             'minimaxai/minimax-m3.1-flash',
+  'claude-3-sonnet':    'minimaxai/minimax-m3.1-flash',
+  // --- Mistral ---
+  'mistral-large':      'mistralai/mistral-large-4-1t-a52b',
+  'gpt-4':              'mistralai/mistral-large-4-1t-a52b',
+  'claude-3-opus':      'mistralai/mistral-large-4-1t-a52b',
   // --- Moonshot Kimi ---
-  'kimi-k3':            'moonshotai/kimi-k3',                 // ~2.8T MoE, 1M ctx (heavily rate limited on free tier)
-  'kimi':               'moonshotai/kimi-k3',
-  'kimi-k2.6':          'moonshotai/kimi-k2.6',               // 262K ctx, more reliable than K3
-  'claude-3-opus':      'moonshotai/kimi-k3',
-
-  // --- GLM (Z.ai) ---
-  'glm-5.3':            'z-ai/glm-5.3',                       // 1M ctx, #2 open model on AA index
-  'glm-pro':            'z-ai/glm-5.3',                       // legacy alias (was glm-5.2)
-  'glm-flash':          'z-ai/glm-5.3-flash',                 // 1M ctx, fast
-  'gpt-4o':             'z-ai/glm-5.3',                       // (was minimax-m3)
-  'gpt-4-faster':       'z-ai/glm-5.3-flash',                 // (was step-3.7-flash)
-  'minimax':            'z-ai/glm-5.3',                       // legacy alias — MiniMax removed from NIM
-
-  // --- NVIDIA Nemotron ---
-  'gpt-3.5-turbo':      'nvidia/nemotron-3-ultra-550b-a55b',  // 550B MoE, 1M ctx
-  'nemotron-ultra':     'nvidia/nemotron-3-ultra-550b-a55b',
-  'nemotron-super':     'nvidia/nemotron-3-super-120b-a12b',  // 262K ctx
-  'nemotron-super-vl':  'nvidia/nemotron-3.5-super-vl-120b-a12b', // early access, multimodal
-  'gpt-4o-mini':        'nvidia/nemotron-3.5-lightning-30b-a3b', // fastest 30B MoE
-  'nemotron-lightning': 'nvidia/nemotron-3.5-lightning-30b-a3b',
-
+  'kimi':               'moonshotai/kimi-k3.1-pro',
   // --- StepFun ---
-  'step-5':             'stepfun-ai/step-5-preview',          // new Oct 2026
-  'step-flash':         'stepfun-ai/step-5-preview',          // legacy alias
-
-  // --- Google / Meta / Poolside / OpenAI OSS ---
-  'gemma':              'google/gemma-4-31b-it',              // 262K ctx
-  'muse-glimmer':       'meta/muse-glimmer-30b',              // 131K ctx
-  'laguna':             'poolside/laguna-xs-2.1',             // coding-focused, 262K ctx
-  'claude-3-sonnet':    'openai/gpt-oss-20b',                 // only the 20B is left
-  'gpt-oss':            'openai/gpt-oss-20b',
-
-  // --- Legacy Mistral aliases (medium/small no longer listed) ---
-  'mistral-medium':     'mistralai/mistral-large',
-  'mistral-small':      'nvidia/nemotron-3.5-lightning-30b-a3b',
-  'gemini-pro':         'z-ai/glm-5.3',
-  'inkling':            'z-ai/glm-5.3',                       // legacy alias
+  'step':               'stepfun-ai/step-5-preview',
+  'step-flash':         'stepfun-ai/step-5-preview',
+  // --- NVIDIA Nemotron ---
+  'nemotron-ultra':     'nvidia/nemotron-3-ultra-550b-a55b',
+  'gpt-3.5-turbo':      'nvidia/nemotron-3-ultra-550b-a55b',
+  'nemotron-lightning': 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'gpt-4o-mini':        'nvidia/nemotron-3.5-lightning-30b-a3b',
+  // --- Poolside (coding model, not for roleplay) ---
+  'laguna':             'poolside/laguna-xs-2.1',
 };
 
-// 🔄 FALLBACK CHAIN — tried in order when the requested model is rate-limited / overloaded / gone.
-// Entries not present in the live /v1/models list are skipped automatically.
+// Tried in order when the requested model is rate limited, overloaded, gone, missing or DEGRADED.
+// Dead entries are skipped automatically via the live model list.
 const FALLBACK_CHAIN = [
-  'z-ai/glm-5.3',
-  'nvidia/nemotron-3-ultra-550b-a55b',
-  'deepseek-ai/deepseek-v4.1-flash',
   'z-ai/glm-5.3-flash',
+  'minimaxai/minimax-m3.1-flash',
+  'mistralai/mistral-large-4-1t-a52b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'stepfun-ai/step-5-preview',
   'nvidia/nemotron-3.5-lightning-30b-a3b',
 ];
 
-// HTTP statuses that trigger a fallback to the next model
-const FALLBACK_STATUSES = new Set([404, 410, 429, 500, 502, 503, 504]);
+// Models that accept a "think" switch (only used when ENABLE_THINKING_MODE=true)
+const THINKING_MODELS = new Set([
+  'z-ai/glm-5.3-flash',
+  'minimaxai/minimax-m3.1-flash',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'stepfun-ai/step-5-preview',
+]);
+const ALWAYS_THINKING = new Set([]);
+const supportsThinking = (id) => THINKING_MODELS.has(id) || ALWAYS_THINKING.has(id);
 
-// 📡 LIVE MODEL LIST — NVIDIA adds/removes models without notice, so ask the API what exists.
-let liveModels = null;      // Set<string> | null (null = not loaded yet / fetch failed)
-let liveModelsAt = null;
+const DEFAULT_MODEL = 'z-ai/glm-5.3-flash';
+
+// ───────────────────────── Live model discovery ─────────────────────────
+let liveModels = null;        // Set of model IDs NIM serves right now (null = not fetched yet)
+let liveModelsUpdated = null;
 
 async function refreshLiveModels() {
+  if (!NIM_API_KEY) return;
   try {
-    const headers = NIM_API_KEY ? { Authorization: `Bearer ${NIM_API_KEY}` } : {};
-    const { data } = await axios.get(`${NIM_API_BASE}/models`, { headers, timeout: 15000 });
-    const ids = (data?.data || []).map(m => m.id).filter(Boolean);
+    const r = await nim.get('/models', { timeout: 15000 });
+    const ids = (r.data?.data || []).map(m => m.id).filter(Boolean);
     if (ids.length > 0) {
       liveModels = new Set(ids);
-      liveModelsAt = new Date().toISOString();
-      const dead = Object.values(MODEL_MAPPING).filter((v, i, a) => a.indexOf(v) === i && !liveModels.has(v));
-      console.log(`📡 Loaded ${ids.length} live NIM models`);
-      if (dead.length) {
-        console.warn(`⚠️  Mapped but not in public model list (may still work if gated, or may be gone): ${dead.join(', ')}`);
-      }
+      liveModelsUpdated = new Date().toISOString();
+      const dead = [...new Set([...Object.values(MODEL_MAPPING), ...FALLBACK_CHAIN])].filter(v => !liveModels.has(v));
+      console.log(`📡 NIM live model list refreshed: ${ids.length} models`);
+      if (dead.length) console.warn(`⚠️  Models NIM no longer lists (auto-skipped): ${dead.join(', ')}`);
     }
   } catch (e) {
-    console.warn(`⚠️  Could not refresh NIM model list: ${e.message} (using static lists)`);
+    console.warn(`⚠️  Could not refresh NIM model list (${e.response?.status || e.message}). Using built-in mapping as-is.`);
   }
 }
+// If we have no live list yet, assume everything is available.
+const isLive = (id) => !liveModels || liveModels.has(id);
 
-const isLive = (id) => liveModels === null || liveModels.has(id);
+function resolveModel(requested) {
+  let target = MODEL_MAPPING[requested];
+  if (target && !isLive(target)) {
+    console.warn(`⚠️  '${requested}' → ${target} is no longer on NIM, using fallback`);
+    target = null;
+  }
+  // Not an alias: accept a full NIM model ID (e.g. "z-ai/glm-5.3-flash")
+  if (!target && requested) {
+    if (liveModels ? liveModels.has(requested) : requested.includes('/')) target = requested;
+  }
+  if (!target) {
+    const name = String(requested || '').toLowerCase();
+    if (name.includes('gpt-4') || name.includes('opus') || name.includes('405b')) target = 'mistralai/mistral-large-4-1t-a52b';
+    else if (name.includes('claude') || name.includes('gemini') || name.includes('70b')) target = 'minimaxai/minimax-m3.1-flash';
+    else target = DEFAULT_MODEL;
+  }
+  return target;
+}
 
-// 🛡️ ROLEPLAY GUARD - Injected into every request to prevent the model from speaking as the user
+// ───────────────────────── Roleplay guard ─────────────────────────
 const RP_GUARD_INSTRUCTION = `You are ONLY the character described in the system prompt or conversation. Follow these rules strictly:
 - You ONLY speak, act, and think as the character. You do NEVER write or generate any dialogue, actions, or thoughts for the user or any other character that the user is playing.
 - Do NOT use labels like "User:", "Human:", "You:" or any prefix to simulate the user's side of the conversation.
@@ -136,440 +145,413 @@ const RP_GUARD_INSTRUCTION = `You are ONLY the character described in the system
 - Stop your response immediately after your character's turn ends.
 - If you feel the scene needs a reaction from the user, end your response and wait.`;
 
-// 🛡️ ROLEPLAY GUARD - Strips any text where the model broke character and started writing as the user
-function stripUserBreakout(text) {
-  const lines = text.split('\n');
-  const cleaned = [];
-  let dropping = false;
-
-  const userLabels = [
-    /^(User|Human|You|Me|Player)\s*[:：]/i,
-    /^---+\s*$/,
-    /^\*{0,3}\s*(User|Human|You|Me|Player)\s*\*{0,3}\s*[:：]/i
-  ];
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (userLabels.some(pattern => pattern.test(trimmed))) {
-      dropping = true;
-      continue;
-    }
-    if (dropping) {
-      if (trimmed === '') continue;
-      if (trimmed.startsWith('*')) {
-        dropping = false;
-        cleaned.push(line);
-      }
-      continue;
-    }
-    cleaned.push(line);
-  }
-
-  const result = cleaned.join('\n');
-  const lastUserLabel = result.search(/\n(?:User|Human|You|Me|Player)\s*[:：]/i);
-  if (lastUserLabel !== -1) {
-    return result.substring(0, lastUserLabel).trimEnd();
-  }
-  return result.trimEnd();
-}
-
-// 🎨 THINKING-CAPABLE MODELS
-const THINKING_MODELS = [
-  'deepseek-ai/deepseek-v4-pro-0813',
-  'deepseek-ai/deepseek-v4.1-flash',
-  'moonshotai/kimi-k3',
-  'moonshotai/kimi-k2.6',
-  'z-ai/glm-5.3',
-  'z-ai/glm-5.3-flash',
-  'nvidia/nemotron-3-ultra-550b-a55b',
-  'nvidia/nemotron-3-super-120b-a12b',
-  'nvidia/nemotron-3.5-lightning-30b-a3b',
-  'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'stepfun-ai/step-5-preview',
+// Removes lines where the model started writing the user's side ("User: ...").
+// Streaming-safe and linear-time: decides per line, and lets normal text through
+// as soon as a line can no longer turn into a label (so replies still stream smoothly).
+const LABEL_WORDS = ['user', 'human', 'you', 'me', 'player'];
+const LABEL_RES = [
+  /^(User|Human|You|Me|Player)\s*[:：]/i,
+  /^---+\s*$/,
+  /^\*{0,3}\s*(User|Human|You|Me|Player)\s*\*{0,3}\s*[:：]/i,
 ];
+const isLabelLine = (t) => LABEL_RES.some(re => re.test(t));
 
-// Adds the right "thinking on" switch for each model family (NIM reads chat_template_kwargs)
-function applyThinkingMode(nimRequest) {
-  const m = nimRequest.model;
-  if (!ENABLE_THINKING_MODE || !THINKING_MODELS.includes(m)) return;
-  if (m.includes('deepseek') || m.includes('kimi')) {
-    nimRequest.chat_template_kwargs = { thinking: true };
-  } else if (m.includes('glm') || m.includes('nemotron') || m.includes('step')) {
-    nimRequest.chat_template_kwargs = { enable_thinking: true };
+function couldBecomeLabel(t) {
+  if (/^-+$/.test(t)) return true;           // might be a "---" line
+  if (t.length >= 24) return false;
+  const s = t.replace(/^\*{0,3}\s*/, '').toLowerCase();
+  if (s === '') return true;
+  return LABEL_WORDS.some(w => {
+    if (w.startsWith(s)) return true;        // still typing the word
+    if (!s.startsWith(w)) return false;
+    const rest = s.slice(w.length).replace(/^[\s*]*/, '');
+    return rest === '' || rest[0] === ':' || rest[0] === '：';
+  });
+}
+
+class BreakoutFilter {
+  constructor() { this.dropping = false; this._resetLine(); }
+  _resetLine() { this.buf = ''; this.sent = 0; this.decision = null; }
+
+  _classify(final) {
+    const t = this.buf.trim();
+    if (isLabelLine(t)) { this.dropping = true; return 'drop'; }
+    if (this.dropping) {
+      if (t === '') return final ? 'drop' : null;
+      if (t[0] !== '*') return 'drop';
+      if (final || !couldBecomeLabel(t)) { this.dropping = false; return 'keep'; }
+      return null;
+    }
+    return (final || !couldBecomeLabel(t)) ? 'keep' : null;
+  }
+
+  _append(chunk) {
+    if (!chunk) return '';
+    this.buf += chunk;
+    if (this.decision === null) this.decision = this._classify(false);
+    if (this.decision === 'keep') {
+      const out = this.buf.slice(this.sent);
+      this.sent = this.buf.length;
+      return out;
+    }
+    return '';
+  }
+
+  _endLine() {
+    if (this.decision === null) this.decision = this._classify(true);
+    const out = this.decision === 'keep' ? this.buf.slice(this.sent) + '\n' : '';
+    this._resetLine();
+    return out;
+  }
+
+  push(text) {
+    const parts = text.split('\n');
+    let out = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) out += this._endLine();
+      out += this._append(parts[i]);
+    }
+    return out;
+  }
+
+  flush() {
+    if (this.buf === '') return '';
+    if (this.decision === null) this.decision = this._classify(true);
+    const out = this.decision === 'keep' ? this.buf.slice(this.sent) : '';
+    this._resetLine();
+    return out;
   }
 }
 
-// 🔄 Helper: make a NIM request with automatic fallback (429 / 5xx / 404 / 410 / timeout)
-async function makeNimRequest(nimRequest, stream) {
-  const fallbacks = FALLBACK_CHAIN.filter(m => m !== nimRequest.model && isLive(m));
-  let primary = [nimRequest.model];
-  if (!isLive(nimRequest.model) && !ALLOW_UNLISTED_MODELS) {
-    console.warn(`⏭️  ${nimRequest.model} is not in NVIDIA's live model list — skipping to fallbacks`);
-    primary = [];
+function stripUserBreakout(text) {
+  const f = new BreakoutFilter();
+  return (f.push(text) + f.flush()).trimEnd();
+}
+
+// ───────────────────────── Upstream request with fallback ─────────────────────────
+function buildBody(base, modelId) {
+  const body = { ...base, model: modelId };
+  if (ENABLE_THINKING_MODE && THINKING_MODELS.has(modelId)) {
+    // NIM reads thinking switches from chat_template_kwargs; models ignore flags they don't use.
+    body.chat_template_kwargs = { thinking: true, enable_thinking: true };
   }
-  const modelsToTry = [...primary, ...fallbacks].slice(0, MAX_FALLBACK_ATTEMPTS);
+  return body;
+}
+
+// Reads the error body NIM sent back (works for JSON and for streamed responses)
+async function extractErrorDetail(err) {
+  if (err.detail !== undefined) return err.detail;
+  const d = err.response?.data;
+  if (!d) return null;
+  const parse = (raw) => {
+    try {
+      const j = JSON.parse(raw);
+      return j.detail || j.error?.message || j.message || null;
+    } catch { return String(raw).slice(0, 300) || null; }
+  };
+  if (typeof d.on === 'function') {
+    return new Promise(resolve => {
+      let s = '';
+      const timer = setTimeout(() => resolve(null), 2000);
+      d.on('data', c => { s += c; });
+      d.on('end', () => { clearTimeout(timer); resolve(parse(s)); });
+      d.on('error', () => { clearTimeout(timer); resolve(null); });
+    });
+  }
+  return parse(typeof d === 'string' ? d : JSON.stringify(d));
+}
+
+async function makeNimRequest(baseBody, stream) {
+  const chain = [baseBody.model, ...FALLBACK_CHAIN.filter(m => m !== baseBody.model)];
+  let modelsToTry = chain.filter(isLive);
+  if (modelsToTry.length === 0) modelsToTry = chain;
 
   for (let i = 0; i < modelsToTry.length; i++) {
-    const modelAttempt = modelsToTry[i];
-    const attemptRequest = { ...nimRequest, model: modelAttempt };
-
-    // chat_template_kwargs are model-specific — recompute for the fallback model
-    delete attemptRequest.chat_template_kwargs;
-    applyThinkingMode(attemptRequest);
-
-    const startedAt = Date.now();
-    console.log(`➡️  Trying ${modelAttempt} (attempt ${i + 1}/${modelsToTry.length})`);
-
+    const modelId = modelsToTry[i];
     try {
-      const response = await axios.post(`${NIM_API_BASE}/chat/completions`, attemptRequest, {
-        headers: {
-          'Authorization': `Bearer ${NIM_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        responseType: stream ? 'stream' : 'json',
-        timeout: UPSTREAM_TIMEOUT_MS
+      const response = await nim.post('/chat/completions', buildBody(baseBody, modelId), {
+        responseType: stream ? 'stream' : 'json'
       });
-
-      response._usedModel = modelAttempt;
-      console.log(`✅ ${modelAttempt} responded in ${Date.now() - startedAt}ms`);
+      if (modelId !== baseBody.model) console.log(`✅ Fell back to: ${modelId}`);
       return response;
-
     } catch (err) {
-      const status = err.response?.status;
-      const isTimeout = err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT';
-      const isLast = i === modelsToTry.length - 1;
-
-      // Free the socket if upstream sent an error body as a stream
+      const detail = await extractErrorDetail(err); // read the body first, then free the stream
+      err.detail = detail;
       err.response?.data?.destroy?.();
-
-      if (FALLBACK_STATUSES.has(status) || isTimeout) {
-        const why = isTimeout ? 'timeout' : status;
-        console.warn(`⚠️  ${why} on ${modelAttempt} after ${Date.now() - startedAt}ms — ${isLast ? 'no more fallbacks' : `trying ${modelsToTry[i + 1]}`}`);
+      const status = err.response?.status;
+      const isLast = i === modelsToTry.length - 1;
+      // NVIDIA answers 400 "Function id ...: DEGRADED function cannot be invoked" when a model's
+      // deployment is unhealthy. That one is worth a fallback; other 400s are our fault, not the model's.
+      const degraded = status === 400 && /DEGRADED|cannot be invoked/i.test(detail || '');
+      err.degraded = degraded;
+      // 429 rate limit · 503 overloaded · 410 gone · 404 not found · DEGRADED · timeouts
+      const retryable = degraded || [429, 503, 410, 404].includes(status) || err.code === 'ECONNABORTED';
+      if (retryable) {
+        const why = degraded ? 'DEGRADED' : (status || err.code);
+        console.warn(`⚠️  ${why} on ${modelId} — ${isLast ? 'all fallbacks exhausted' : `trying ${modelsToTry[i + 1]}`}`);
         if (isLast) throw err;
         continue;
       }
-
       throw err;
     }
   }
 }
 
-// Resolve whatever model name Janitor AI sends into a real NIM model id
-function resolveModel(requested) {
-  if (!requested) return 'z-ai/glm-5.3';
-  if (MODEL_MAPPING[requested]) return MODEL_MAPPING[requested];
+// ───────────────────────── Streaming ─────────────────────────
+function pipeStream(upstream, res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders?.();
 
-  // Full NIM ids (e.g. "z-ai/glm-5.3") pass straight through — no probe request needed
-  if (liveModels?.has(requested) || requested.includes('/')) return requested;
+  const filter = RP_GUARD ? new BreakoutFilter() : null;
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+  let reasoningOpen = false;
+  let lastMeta = { id: `chatcmpl-${Date.now()}`, created: Math.floor(Date.now() / 1000), model: 'nim' };
+  let finished = false;
 
-  const modelLower = requested.toLowerCase();
-  if (modelLower.includes('gpt-4') || modelLower.includes('opus') || modelLower.includes('405b')) {
-    return 'z-ai/glm-5.3';
-  } else if (modelLower.includes('claude') || modelLower.includes('gemini') || modelLower.includes('70b')) {
-    return 'z-ai/glm-5.3';
-  }
-  return 'z-ai/glm-5.3-flash'; // fast, reliable default
+  const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    const tail = (reasoningOpen ? '\n</think>\n\n' : '') + (filter ? filter.flush() : '');
+    if (tail) {
+      send({
+        id: lastMeta.id, object: 'chat.completion.chunk', created: lastMeta.created, model: lastMeta.model,
+        choices: [{ index: 0, delta: { content: tail }, finish_reason: null }],
+      });
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  };
+
+  // Stop paying for tokens nobody will read
+  res.on('close', () => { if (!finished) { finished = true; upstream.destroy(); } });
+
+  const handleLine = (line) => {
+    if (!line.startsWith('data:')) return; // ignore comments / blank lines
+    const payload = line.slice(5).trim();
+    if (payload === '[DONE]') { finish(); return; }
+
+    let data;
+    try { data = JSON.parse(payload); } catch { return; }
+    lastMeta = { id: data.id || lastMeta.id, created: data.created || lastMeta.created, model: data.model || lastMeta.model };
+
+    const choice = data.choices?.[0];
+    if (!choice) { send(data); return; } // e.g. usage-only chunk
+
+    const delta = choice.delta || {};
+    const reasoning = delta.reasoning_content ?? delta.reasoning;
+    const content = delta.content;
+    let out = '';
+
+    if (SHOW_REASONING && reasoning) {
+      out += (reasoningOpen ? '' : '<think>\n') + reasoning;
+      reasoningOpen = true;
+    }
+    if (content) {
+      if (reasoningOpen) { out += '\n</think>\n\n'; reasoningOpen = false; }
+      out += filter ? filter.push(content) : content;
+    }
+    if (choice.finish_reason) {
+      if (reasoningOpen) { out += '\n</think>\n\n'; reasoningOpen = false; }
+      if (filter) out += filter.flush();
+    }
+
+    delete delta.reasoning_content;
+    delete delta.reasoning;
+    // Empty-content chunks are still forwarded: they double as keep-alives while a model is thinking
+    delta.content = out;
+    choice.delta = delta;
+    send(data);
+  };
+
+  upstream.on('data', (chunk) => {
+    buffer += decoder.write(chunk);
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const l of lines) handleLine(l.trim());
+  });
+  upstream.on('end', () => { if (buffer.trim()) handleLine(buffer.trim()); finish(); });
+  upstream.on('error', (err) => { console.error('Stream error:', err.message); finish(); });
 }
 
-// Health check endpoint
+// ───────────────────────── Routes ─────────────────────────
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'OpenAI to NVIDIA NIM Proxy (Janitor AI Optimized)',
+    version: '3.1',
     reasoning_display: SHOW_REASONING,
     thinking_mode: ENABLE_THINKING_MODE,
+    roleplay_guard: RP_GUARD,
     nim_api_configured: !!NIM_API_KEY,
-    available_models: Object.keys(MODEL_MAPPING).length,
-    live_nim_models: liveModels ? liveModels.size : null,
-    live_models_refreshed: liveModelsAt,
-    optimized_for: 'Janitor AI',
-    last_updated: 'October 2026'
+    available_models: Object.keys(MODEL_MAPPING).filter(k => isLive(MODEL_MAPPING[k])).length,
+    live_models_on_nim: liveModels ? liveModels.size : null,
+    live_models_updated: liveModelsUpdated,
+    last_updated: 'December 2026',
   });
 });
 
-// Root endpoint
 app.get('/', (req, res) => {
   res.json({
     service: 'OpenAI to NVIDIA NIM Proxy',
-    version: '3.0',
+    version: '3.1',
     optimized_for: 'Janitor AI',
     status: 'running',
-    endpoints: {
-      health: '/health',
-      models: '/v1/models',
-      chat: '/v1/chat/completions'
-    },
+    endpoints: { health: '/health', models: '/v1/models (add ?all=true for every NIM model)', chat: '/v1/chat/completions' },
     featured_models: {
-      best_quality:   'gpt-4 → z-ai/glm-5.3 (1M ctx)',
-      best_roleplay:  'glm-5.3 / gpt-4o → z-ai/glm-5.3 (1M ctx)',
-      newest_big:     'kimi-k3 → moonshotai/kimi-k3 (often rate limited)',
-      most_popular:   'gpt-3.5-turbo → nemotron-3-ultra-550b',
-      fastest:        'gpt-4o-mini → nemotron-3.5-lightning-30b | glm-flash → glm-5.3-flash',
-      tip:            'You can also send any full NIM id, e.g. "z-ai/glm-5.3"'
-    }
+      all_rounder: 'glm-flash → z-ai/glm-5.3-flash',
+      roleplay_favorite: 'minimax → minimax-m3.1-flash',
+      big_and_creative: 'mistral-large → mistral-large-4-1t-a52b',
+      other: 'kimi, step, nemotron-ultra, nemotron-lightning',
+    },
   });
 });
 
-// List models endpoint (OpenAI compatible)
+// Default: aliases whose model NIM still serves. ?all=true also lists every live NIM model ID
+// (any of those full IDs can be pasted into Janitor AI as the model name).
 app.get('/v1/models', (req, res) => {
-  const models = Object.keys(MODEL_MAPPING).map(model => ({
-    id: model,
-    object: 'model',
-    created: Math.floor(Date.now() / 1000),
-    owned_by: 'nvidia-nim-proxy',
-    nim_model: MODEL_MAPPING[model],
-    supports_thinking: THINKING_MODELS.includes(MODEL_MAPPING[model])
-  }));
+  const now = Math.floor(Date.now() / 1000);
+  const models = Object.keys(MODEL_MAPPING)
+    .filter(m => isLive(MODEL_MAPPING[m]))
+    .map(m => ({
+      id: m, object: 'model', created: now, owned_by: 'nvidia-nim-proxy',
+      nim_model: MODEL_MAPPING[m], supports_thinking: supportsThinking(MODEL_MAPPING[m]),
+    }));
 
-  res.json({
-    object: 'list',
-    data: models
-  });
+  if (req.query.all === 'true' && liveModels) {
+    const have = new Set(models.map(m => m.id));
+    for (const id of liveModels) {
+      if (have.has(id)) continue;
+      models.push({ id, object: 'model', created: now, owned_by: 'nvidia-nim', nim_model: id, supports_thinking: supportsThinking(id) });
+    }
+  }
+  res.json({ object: 'list', data: models });
 });
 
-// Chat completions endpoint (main proxy)
 app.post('/v1/chat/completions', async (req, res) => {
   try {
     if (!NIM_API_KEY) {
       return res.status(500).json({
-        error: {
-          message: 'NIM_API_KEY not configured. Please add your NVIDIA API key in Render environment variables.',
-          type: 'configuration_error',
-          code: 500
-        }
+        error: { message: 'NIM_API_KEY not configured. Please add your NVIDIA API key in Render environment variables.', type: 'configuration_error', code: 500 },
       });
     }
 
-    const { model, messages, temperature, max_tokens, stream,
-            top_p, frequency_penalty, presence_penalty, stop, seed } = req.body;
+    const { model, messages: incoming, temperature, max_tokens, stream } = req.body;
+    if (!Array.isArray(incoming) || incoming.length === 0) {
+      return res.status(400).json({ error: { message: '"messages" must be a non-empty array.', type: 'invalid_request_error', code: 400 } });
+    }
 
     const nimModel = resolveModel(model);
 
-    // 🛡️ ROLEPLAY GUARD - Inject character-only instruction
-    const systemIndex = messages.findIndex(m => m.role === 'system');
-    if (systemIndex !== -1) {
-      messages[systemIndex] = {
-        ...messages[systemIndex],
-        content: messages[systemIndex].content + '\n\n' + RP_GUARD_INSTRUCTION
-      };
-    } else {
-      messages.unshift({ role: 'system', content: RP_GUARD_INSTRUCTION });
+    // Copy (don't mutate the request body) and add the roleplay guard
+    const messages = incoming.slice();
+    if (RP_GUARD) {
+      const si = messages.findIndex(m => m.role === 'system');
+      if (si !== -1) {
+        messages[si] = { ...messages[si], content: `${messages[si].content}\n\n${RP_GUARD_INSTRUCTION}` };
+      } else {
+        messages.unshift({ role: 'system', content: RP_GUARD_INSTRUCTION });
+      }
     }
 
-    const nimRequest = {
+    const baseBody = {
       model: nimModel,
-      messages: messages,
+      messages,
       temperature: temperature ?? 0.7,
       max_tokens: max_tokens || 12000,
-      stream: stream || false
+      stream: !!stream,
     };
+    if (FORWARD_SAMPLING) {
+      for (const k of ['top_p', 'frequency_penalty', 'presence_penalty', 'stop']) {
+        if (req.body[k] !== undefined && req.body[k] !== null) baseBody[k] = req.body[k];
+      }
+    }
 
-    // Pass through sampling params Janitor AI sends (only if provided)
-    if (top_p !== undefined) nimRequest.top_p = top_p;
-    if (frequency_penalty !== undefined) nimRequest.frequency_penalty = frequency_penalty;
-    if (presence_penalty !== undefined) nimRequest.presence_penalty = presence_penalty;
-    if (stop !== undefined) nimRequest.stop = stop;
-    if (seed !== undefined) nimRequest.seed = seed;
-
-    // 🔄 Use fallback-aware request helper (applies thinking mode per model)
-    const response = await makeNimRequest(nimRequest, stream || false);
+    const response = await makeNimRequest(baseBody, !!stream);
 
     if (stream) {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-
-      let buffer = '';
-      let reasoningStarted = false;
-      let contentAccumulator = '';
-      let flushedUpTo = 0;
-      const LOOKAHEAD = 200;
-
-      response.data.on('data', (chunk) => {
-        buffer += chunk.toString();
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        lines.forEach(line => {
-          if (line.startsWith('data: ')) {
-            if (line.includes('[DONE]')) {
-              if (contentAccumulator.length > flushedUpTo) {
-                const remaining = stripUserBreakout(contentAccumulator.substring(flushedUpTo));
-                if (remaining.length > 0) {
-                  const doneFlush = {
-                    choices: [{ delta: { content: remaining }, index: 0 }]
-                  };
-                  res.write(`data: ${JSON.stringify(doneFlush)}\n\n`);
-                }
-              }
-              res.write(line + '\n\n');
-              return;
-            }
-
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (data.choices?.[0]?.delta) {
-                const delta = data.choices[0].delta;
-                // Newer NIM builds emit `reasoning`, older ones `reasoning_content`
-                const reasoning = delta.reasoning_content ?? delta.reasoning;
-                const content = delta.content;
-
-                if (SHOW_REASONING) {
-                  let combinedContent = '';
-                  if (reasoning && !reasoningStarted) {
-                    combinedContent = '<think>\n' + reasoning;
-                    reasoningStarted = true;
-                  } else if (reasoning) {
-                    combinedContent = reasoning;
-                  }
-                  if (content && reasoningStarted) {
-                    combinedContent += '\n</think>\n\n' + content;
-                    reasoningStarted = false;
-                  } else if (content) {
-                    combinedContent += content;
-                  }
-                  if (combinedContent) {
-                    delta.content = combinedContent;
-                  }
-                  delete delta.reasoning_content;
-                  delete delta.reasoning;
-                } else {
-                  delta.content = content || '';
-                  delete delta.reasoning_content;
-                  delete delta.reasoning;
-                }
-
-                const chunkText = delta.content || '';
-                if (chunkText) {
-                  contentAccumulator += chunkText;
-                  const filtered = stripUserBreakout(contentAccumulator);
-                  const safeEnd = Math.max(flushedUpTo, filtered.length - LOOKAHEAD);
-                  if (safeEnd > flushedUpTo) {
-                    const toSend = filtered.substring(flushedUpTo, safeEnd);
-                    flushedUpTo = safeEnd;
-                    delta.content = toSend;
-                    res.write(`data: ${JSON.stringify(data)}\n\n`);
-                  }
-                  return;
-                }
-              }
-              res.write(`data: ${JSON.stringify(data)}\n\n`);
-            } catch (e) {
-              res.write(line + '\n');
-            }
-          }
-        });
-      });
-
-      response.data.on('end', () => res.end());
-      response.data.on('error', (err) => {
-        console.error('Stream error:', err);
-        res.end();
-      });
-    } else {
-      const openaiResponse = {
-        id: `chatcmpl-${Date.now()}`,
-        object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
-        model: model,
-        choices: response.data.choices.map(choice => {
-          let fullContent = choice.message?.content || '';
-          fullContent = stripUserBreakout(fullContent);
-          const reasoningText = choice.message?.reasoning_content ?? choice.message?.reasoning;
-          if (SHOW_REASONING && reasoningText) {
-            fullContent = '<think>\n' + reasoningText + '\n</think>\n\n' + fullContent;
-          }
-          return {
-            index: choice.index,
-            message: {
-              role: choice.message.role,
-              content: fullContent
-            },
-            finish_reason: choice.finish_reason
-          };
-        }),
-        usage: response.data.usage || {
-          prompt_tokens: 0,
-          completion_tokens: 0,
-          total_tokens: 0
-        }
-      };
-      res.json(openaiResponse);
+      pipeStream(response.data, res);
+      return;
     }
 
+    const data = response.data;
+    res.json({
+      id: data.id || `chatcmpl-${Date.now()}`,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: (data.choices || []).map(choice => {
+        const msg = choice.message || {};
+        let text = msg.content || '';
+        if (RP_GUARD) text = stripUserBreakout(text);
+        const reasoning = msg.reasoning_content ?? msg.reasoning;
+        if (SHOW_REASONING && reasoning) text = `<think>\n${reasoning}\n</think>\n\n${text}`;
+        return {
+          index: choice.index,
+          message: { role: msg.role || 'assistant', content: text },
+          finish_reason: choice.finish_reason,
+        };
+      }),
+      usage: data.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    });
   } catch (error) {
     console.error('Proxy error:', error.message);
+    const status = error.response?.status;
+    const detail = await extractErrorDetail(error);
 
-    let errorMessage = error.message || 'Internal server error';
-    if (error.response?.status === 401) {
-      errorMessage = 'Invalid NVIDIA API key. Please check your NIM_API_KEY in environment variables.';
-    } else if (error.response?.status === 429) {
-      errorMessage = 'Rate limited (NVIDIA free tier is ~40 requests/min). Please wait 60 seconds and try again.';
+    let message = error.message || 'Internal server error';
+    if (status === 401) message = 'Invalid NVIDIA API key. Please check your NIM_API_KEY in environment variables.';
+    else if (error.degraded) message = 'NVIDIA reports these models as degraded right now. Please try again in a few minutes or pick another model.';
+    else if (status === 429) {
+      message = 'All models are rate limited. Please wait 60 seconds and try again.';
       res.setHeader('Retry-After', error.response?.headers?.['retry-after'] || 60);
-    } else if (error.response?.status === 503) {
-      errorMessage = 'NIM servers are overloaded. Fallback models also failed. Please try again shortly.';
-    } else if (error.response?.status === 404 || error.response?.status === 410) {
-      errorMessage = 'Model is no longer available on NIM and all fallbacks failed. Try a different model.';
-    } else if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
-      errorMessage = 'NVIDIA NIM timed out. Please try again or pick a faster model (e.g. glm-flash).';
-    } else if (error.response?.data?.detail) {
-      errorMessage = error.response.data.detail;
     }
+    else if (status === 503) message = 'NIM servers are overloaded. All fallback models are also full. Please try again shortly.';
+    else if (status === 410 || status === 404) message = 'Model is no longer available on NIM. Please try a different model (see /v1/models).';
+    else if (error.code === 'ECONNABORTED') message = 'NIM took too long to respond. Try a faster model (e.g. glm-flash).';
+    else if (detail) message = detail;
 
     if (!res.headersSent) {
-      res.status(error.response?.status || 500).json({
-        error: {
-          message: errorMessage,
-          type: 'invalid_request_error',
-          code: error.response?.status || 500
-        }
-      });
+      res.status(status || 500).json({ error: { message, type: 'invalid_request_error', code: status || 500 } });
+    } else {
+      res.end();
     }
   }
 });
 
-// Catch-all for unsupported endpoints
 app.all('*', (req, res) => {
   res.status(404).json({
-    error: {
-      message: `Endpoint ${req.path} not found. Available endpoints: /health, /v1/models, /v1/chat/completions`,
-      type: 'invalid_request_error',
-      code: 404
-    }
+    error: { message: `Endpoint ${req.path} not found. Available endpoints: /health, /v1/models, /v1/chat/completions`, type: 'invalid_request_error', code: 404 },
   });
 });
 
-app.listen(PORT, '0.0.0.0', async () => {
+// ───────────────────────── Startup ─────────────────────────
+refreshLiveModels();
+setInterval(refreshLiveModels, 30 * 60 * 1000).unref();
+
+if (KEEP_ALIVE && process.env.RENDER_EXTERNAL_URL) {
+  setInterval(() => {
+    axios.get(`${process.env.RENDER_EXTERNAL_URL}/health`, { timeout: 10000 }).catch(() => {});
+  }, 10 * 60 * 1000).unref();
+}
+
+app.listen(PORT, '0.0.0.0', () => {
   console.log('═══════════════════════════════════════════════════════');
-  console.log('🚀 OpenAI → NVIDIA NIM Proxy (Janitor AI Optimized)');
+  console.log('🚀 OpenAI → NVIDIA NIM Proxy v3.1 (Janitor AI Optimized)');
   console.log('═══════════════════════════════════════════════════════');
-  console.log(`📡 Server running on port ${PORT}`);
-  console.log(`🏥 Health check: http://localhost:${PORT}/health`);
-  console.log(`📋 Models list: http://localhost:${PORT}/v1/models`);
-  console.log('');
-  console.log('⚙️  Configuration:');
-  console.log(`   • Reasoning display: ${SHOW_REASONING ? '✅ ENABLED' : '❌ DISABLED'}`);
-  console.log(`   • Thinking mode:     ${ENABLE_THINKING_MODE ? '✅ ENABLED' : '❌ DISABLED'}`);
-  console.log(`   • API key:           ${NIM_API_KEY ? '✅ Configured' : '❌ Missing'}`);
-  console.log(`   • Max tokens:        12000 (default)`);
-  console.log(`   • Fallback triggers: ${[...FALLBACK_STATUSES].join(', ')} + timeout`);
-  console.log(`   • Max attempts:      ${MAX_FALLBACK_ATTEMPTS}`);
-  console.log('');
-  console.log('🎯 Main Aliases (October 2026):');
-  console.log('   • gpt-4            → GLM-5.3');
-  console.log('   • gpt-4o           → GLM-5.3');
-  console.log('   • glm-flash        → GLM-5.3 Flash');
-  console.log('   • deepseek-flash   → DeepSeek V4.1 Flash');
-  console.log('   • kimi-k3          → Kimi K3 (often 429 on free tier)');
-  console.log('   • gpt-3.5-turbo    → Nemotron 3 Ultra 550B');
-  console.log('   • gpt-4o-mini      → Nemotron 3.5 Lightning 30B');
-  console.log('   • step-5           → Step-5 Preview');
-  console.log('');
-  console.log('🔄 Fallback Chain:');
+  console.log(`📡 Port ${PORT}  |  🏥 /health  |  📋 /v1/models`);
+  console.log(`   • API key:          ${NIM_API_KEY ? '✅ Configured' : '❌ Missing'}`);
+  console.log(`   • Reasoning shown:  ${SHOW_REASONING ? '✅' : '❌'}   Thinking mode: ${ENABLE_THINKING_MODE ? '✅' : '❌'}`);
+  console.log(`   • Roleplay guard:   ${RP_GUARD ? '✅' : '❌'}   Sampling params forwarded: ${FORWARD_SAMPLING ? '✅' : '❌'}`);
+  console.log(`   • Keep-alive ping:  ${KEEP_ALIVE ? '✅' : '❌'}   Timeout: ${REQUEST_TIMEOUT_MS / 1000}s`);
+  console.log('🔄 Fallback chain (429/503/410/404/DEGRADED/timeout):');
   FALLBACK_CHAIN.forEach((m, i) => console.log(`   ${i + 1}. ${m}`));
   console.log('═══════════════════════════════════════════════════════');
-
-  // Discover what NIM actually serves right now, then refresh every 30 minutes
-  await refreshLiveModels();
-  setInterval(refreshLiveModels, 30 * 60 * 1000).unref();
 });
